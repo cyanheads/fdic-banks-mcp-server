@@ -1,6 +1,6 @@
 # fdic-banks-mcp-server - Directory Structure
 
-Generated on: 2026-11-25 10:11:22
+Generated on: 2026-12-14 23:21:55
 
 ```text
 fdic-banks-mcp-server/
@@ -28,6 +28,7 @@ fdic-banks-mcp-server/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
+│   ├── 0.5.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -160,6 +161,7 @@ fdic-banks-mcp-server/
 │   │       │   ├── search-failures.tool.ts
 │   │       │   └── search-institutions.tool.ts
 │   │       ├── input-schemas.ts
+│   │       ├── institution-identity.ts
 │   │       ├── markdown.ts
 │   │       └── read-bounds.ts
 │   ├── services/
@@ -175,8 +177,11 @@ fdic-banks-mcp-server/
 │   │       ├── insurance-funds.ts
 │   │       ├── metric-catalog.ts
 │   │       ├── normalize.ts
+│   │       ├── panel-buckets.ts
 │   │       ├── peer-stats.ts
 │   │       ├── query-builder.ts
+│   │       ├── read-group.ts
+│   │       ├── resolve-institution.ts
 │   │       ├── types.ts
 │   │       └── us-states.ts
 │   └── index.ts
@@ -212,9 +217,11 @@ fdic-banks-mcp-server/
 │   │   ├── dataframe-query.tool.test.ts
 │   │   ├── dataframe-workflow.test.ts
 │   │   ├── error-severity.test.ts
+│   │   ├── funding-and-loan-metrics.test.ts
 │   │   ├── get-deposits.tool.test.ts
 │   │   ├── get-institution-financials.tool.test.ts
 │   │   ├── get-institution-history.tool.test.ts
+│   │   ├── grouped-financials.test.ts
 │   │   ├── input-schemas.test.ts
 │   │   ├── list-reference.tool.test.ts
 │   │   ├── markdown.test.ts
@@ -246,6 +253,7 @@ fdic-banks-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

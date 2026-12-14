@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-14 · ⚠️ Breaking
+
+Group Call Reports by quarter or headquarters state and see how many banks reported each total.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-11-25 · ⚠️ Breaking
 
 City and county filters match St./Saint, Ste./Sainte, Ft./Fort, and Mt./Mount spellings and per-state county suffixes; fdic_search_institutions pages return each match once; 11 securities, capital, CRE, and farm metrics; fdic_dataframe_query refuses metadata-view names as aliases; mcp-ts-core 0.13.22.
