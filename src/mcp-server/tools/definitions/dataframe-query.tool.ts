@@ -132,7 +132,7 @@ export const dataframeQueryTool = tool('fdic_dataframe_query', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'SELECT prepared but failed on the data',
       recovery:
-        'Wrap the failing cast in TRY_CAST, or filter out the rows the error message names before converting them.',
+        'Filter out failing rows or use TRY(expression) to return NULL on errors such as integer division (//) or remainder (%) by zero. Use TRY_CAST for conversions. SET is unavailable in read-only queries.',
       severity: 'notice',
       thrownBy: 'service',
     },
@@ -287,10 +287,23 @@ export const dataframeQueryTool = tool('fdic_dataframe_query', {
       lines.push('', `Columns: ${result.columns.map(inline).join(', ') || 'none'}`);
       return [{ type: 'text', text: lines.join('\n') }];
     }
-    lines.push('', `| ${result.columns.map(cell).join(' | ')} |`);
-    lines.push(`|${result.columns.map(() => ' --- ').join('|')}|`);
+    // Preserve projection order even for numeric aliases, then include any extra row keys.
+    const columns = [...result.columns];
+    const seen = new Set(columns);
     for (const row of result.rows) {
-      lines.push(`| ${result.columns.map((column) => valueCell(row[column])).join(' | ')} |`);
+      for (const key of Object.keys(row)) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        columns.push(key);
+      }
+    }
+    lines.push('', `| ${columns.map(cell).join(' | ')} |`);
+    lines.push(`|${columns.map(() => ' --- ').join('|')}|`);
+    for (const row of result.rows) {
+      const cells = columns.map((column) =>
+        Object.hasOwn(row, column) ? valueCell(row[column]) : '',
+      );
+      lines.push(`| ${cells.join(' | ')} |`);
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

@@ -60,6 +60,29 @@ async function run(input: Input) {
 }
 
 describe('pages through the production contract', () => {
+  it('keeps numeric aliases in projection order and includes keys found only in later rows', () => {
+    const rendered = tool.format?.({
+      requested_row_limit: 2,
+      effective_row_limit: 2,
+      effective_preview: 2,
+      row_count: 2,
+      row_count_capped: false,
+      columns: ['10', '2'],
+      rows: [
+        { '10': 1, '2': 2 },
+        { '10': 3, '2': 4, constructor: 'tail' },
+      ],
+    });
+    expect(rendered).toEqual([
+      {
+        type: 'text',
+        text: expect.stringContaining(
+          '| 10 | 2 | constructor |\n| --- | --- | --- |\n| 1 | 2 |  |\n| 3 | 4 | tail |',
+        ),
+      },
+    ]);
+  });
+
   it.each([
     'SELECT 1 AS df_ABCDE_FGHIJ',
     'WITH df_ABCDE_FGHIJ AS (SELECT 1 AS n) SELECT * FROM df_ABCDE_FGHIJ',
@@ -302,6 +325,22 @@ describe('pages through the production contract', () => {
 });
 
 describe('SQL rejections', () => {
+  it.each(['//', '%'])('recovers from %s by zero inside the SELECT', async (operator) => {
+    const { result, text } = await run({ sql: `SELECT 7 ${operator} 0 AS x` });
+    const error = toolError(result);
+    expect(error.data?.reason).toBe('sql_execution_error');
+    for (const hint of [error.data?.recovery?.hint, readMarkdownText(text)]) {
+      expect(hint).toContain('TRY(expression)');
+      expect(hint).toContain('SET');
+    }
+    const fixed = await run({
+      sql: `SELECT TRY(7 ${operator} d) AS x FROM (VALUES (0), (2)) t(d) ORDER BY d`,
+    });
+    const value = operator === '//' ? 3 : 1;
+    expect(structured<Output>(fixed.result).rows).toEqual([{ x: null }, { x: value }]);
+    expect(fixed.text).toContain(`|  |\n| ${value} |`);
+  });
+
   it.each<[string, string, number]>([
     ['missing_table', 'SELECT * FROM df_AB12C_3DE45', JsonRpcErrorCode.NotFound],
     ['missing_table', 'SELECT * FROM staging_scratch', JsonRpcErrorCode.NotFound],
