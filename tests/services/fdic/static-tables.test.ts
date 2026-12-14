@@ -24,15 +24,15 @@ import {
 import { normalizeState, US_STATES } from '@/services/fdic/us-states.js';
 
 describe('metric catalog', () => {
-  it('holds 60 unique curated metrics on 60 distinct uppercase FDIC fields', () => {
-    expect(METRIC_NAMES).toHaveLength(60);
-    expect(new Set(METRIC_NAMES).size).toBe(60);
+  it('holds 68 unique curated metrics on 68 distinct uppercase FDIC fields', () => {
+    expect(METRIC_NAMES).toHaveLength(68);
+    expect(new Set(METRIC_NAMES).size).toBe(68);
     for (const name of METRIC_NAMES) {
       const def = METRIC_CATALOG[name];
       expect(def.metric).toBe(name);
       expect(def.field).toMatch(/^[A-Z0-9]+$/);
     }
-    expect(new Set(METRIC_NAMES.map((m) => METRIC_CATALOG[m].field)).size).toBe(60);
+    expect(new Set(METRIC_NAMES.map((m) => METRIC_CATALOG[m].field)).size).toBe(68);
   });
 
   it('maps every metric to its FDIC field, unit, basis, label, and note', () => {
@@ -55,6 +55,41 @@ describe('metric catalog', () => {
         'usd_thousands',
         'point_in_time',
         'Deposits in domestic offices',
+      ],
+      noninterest_bearing_deposits: [
+        'DEPNIDOM',
+        'usd_thousands',
+        'point_in_time',
+        'Noninterest-bearing deposits in domestic offices',
+        'Domestic demand deposits and noninterest-bearing time and savings deposits. Unavailable for Thrift Financial Report filers before 2004.',
+      ],
+      interest_bearing_deposits: [
+        'DEPIDOM',
+        'usd_thousands',
+        'point_in_time',
+        'Interest-bearing deposits in domestic offices',
+        'Domestic interest-bearing time and savings deposits. Unavailable for thrift filers with assets under $300 million and a risk-based capital ratio of at least 12%.',
+      ],
+      time_deposits: [
+        'NTRTIME',
+        'usd_thousands',
+        'point_in_time',
+        'Time deposits in domestic offices',
+        'Domestic nontransaction time deposits. Before 2004, unavailable for thrift filers with assets under $300 million and a risk-based capital ratio above 12%.',
+      ],
+      large_time_deposits: [
+        'NTRTMLGJ',
+        'usd_thousands',
+        'point_in_time',
+        'Large time deposits in domestic offices',
+        'Domestic time deposits over $250,000 from 2010Q1. The earlier threshold was $100,000 or more through 2009Q4, with different coverage for historical thrift reports. Unavailable for insured US branches of foreign banks.',
+      ],
+      core_deposits: [
+        'COREDEP',
+        'usd_thousands',
+        'point_in_time',
+        'Core deposits',
+        'Retail deposits in domestic offices',
       ],
       insured_deposits: [
         'DEPINS',
@@ -93,6 +128,13 @@ describe('metric catalog', () => {
         'point_in_time',
         'Total risk-weighted assets',
         Z,
+      ],
+      gross_loans: [
+        'LNLSGR',
+        'usd_thousands',
+        'point_in_time',
+        'Gross loans and leases',
+        'Total loans and lease financing receivables net of unearned income',
       ],
       net_loans: ['LNLSNET', 'usd_thousands', 'point_in_time', 'Net loans and leases'],
       securities: ['SC', 'usd_thousands', 'point_in_time', 'Total securities'],
@@ -176,6 +218,13 @@ describe('metric catalog', () => {
         'Commercial real estate loans not secured by real estate',
       ],
       consumer_loans: ['LNCON', 'usd_thousands', 'point_in_time', 'Consumer loans'],
+      loans_past_due_30_89: [
+        'P3LNLS',
+        'usd_thousands',
+        'point_in_time',
+        'Loans and leases 30–89 days past due',
+        'Outstanding balances still accruing interest. Null before 2001Q1.',
+      ],
       noncurrent_loans: ['NCLNLS', 'usd_thousands', 'point_in_time', 'Noncurrent loans and leases'],
       loan_loss_allowance: [
         'LNATRES',
@@ -210,6 +259,13 @@ describe('metric catalog', () => {
         'percent',
         'ytd_annualized',
         'Net interest margin (year to date, annualized)',
+      ],
+      cost_of_funds: [
+        'INTEXPYQ',
+        'percent',
+        'quarter_annualized',
+        'Cost of funding earning assets (quarter, annualized)',
+        'Annualized interest expense on deposits and other borrowings as a percentage of average earning assets on a consolidated basis',
       ],
       efficiency_ratio: [
         'EEFFQR',

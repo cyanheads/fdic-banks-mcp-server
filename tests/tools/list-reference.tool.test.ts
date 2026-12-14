@@ -55,8 +55,10 @@ describe('fdic_list_reference', () => {
         basis: def.basis,
         label: def.label,
       });
+      expect(entry.note).toBe(def.note);
       expect(text).toContain(`**${entry.code}**`);
-      expect(text).toContain(`field ${def.field}`);
+      expect(text).toContain(`field ${def.field} · unit ${def.unit} · basis ${def.basis}`);
+      if (entry.note) expect(text).toContain(`note: ${entry.note}`);
     }
     expect(output.entries.filter((e) => e.in_default_set)).toHaveLength(15);
     expect(output.entries.find((e) => e.code === 'cet1_ratio')).toMatchObject({
@@ -69,8 +71,9 @@ describe('fdic_list_reference', () => {
       basis: 'year_to_date',
       in_default_set: false,
     });
-    expect(output.entries).toHaveLength(60);
-    expect(text).toContain('## FDIC reference — metrics (60 entries)');
+    expect(output.entries).toHaveLength(68);
+    expect(new Set(output.entries.map((entry) => entry.field)).size).toBe(68);
+    expect(text).toContain('## FDIC reference — metrics (68 entries)');
     expect(text).toContain('in default set: yes');
     expect(text).toContain(`note: ${ZERO_UNREPORTED_NOTE}`);
   });

@@ -213,6 +213,44 @@ describe('normalizeFailure', () => {
 });
 
 describe('metricValues', () => {
+  it('keeps reported zeroes beside absent, null and unreported funding and loan fields', () => {
+    expect(
+      metricValues(
+        {
+          INTEXPYQ: 0,
+          DEPNIDOM: null,
+          NTRTIME: 0,
+          NTRTMLGJ: 0,
+          COREDEP: 0,
+          P3LNLS: 0,
+          LNLSGR: 0,
+          RBC: 0,
+        },
+        [
+          'cost_of_funds',
+          'noninterest_bearing_deposits',
+          'interest_bearing_deposits',
+          'time_deposits',
+          'large_time_deposits',
+          'core_deposits',
+          'loans_past_due_30_89',
+          'gross_loans',
+          'total_risk_based_capital',
+        ],
+      ),
+    ).toEqual({
+      cost_of_funds: 0,
+      noninterest_bearing_deposits: null,
+      interest_bearing_deposits: null,
+      time_deposits: 0,
+      large_time_deposits: 0,
+      core_deposits: 0,
+      loans_past_due_30_89: 0,
+      gross_loans: 0,
+      total_risk_based_capital: null,
+    });
+  });
+
   it('nulls an exact 0 on zero-means-unreported ratios and keeps 0 elsewhere', () => {
     const data = { IDT1CER: 0, RBCRWAJ: 0, RBC1AAJ: 9.8, NCLNLSR: 0, ESTINS: 0, ROAQ: -0.5 };
     expect(
