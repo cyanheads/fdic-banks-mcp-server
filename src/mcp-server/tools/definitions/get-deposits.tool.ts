@@ -18,6 +18,7 @@ import {
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { callBudget, getFdicService } from '@/services/fdic/fdic-service.js';
 import { countyName } from '@/services/fdic/query-builder.js';
+import { readGroup } from '@/services/fdic/read-group.js';
 import type { BranchRecord, SodBucket, SodGeography } from '@/services/fdic/types.js';
 import { normalizeState } from '@/services/fdic/us-states.js';
 import { blankAsUnset, stateInput } from '../input-schemas.js';
@@ -486,9 +487,9 @@ export const getDepositsTool = tool('fdic_get_deposits', {
 
     if (input.cert !== undefined && mode === 'institution') {
       const cert = input.cert;
-      const [found, stateMarkets] = await Promise.all([
-        service.getBranches({ cert, year }, ctx, budget),
-        service.sodStateMarkets(year, ctx, budget),
+      const [found, stateMarkets] = await readGroup(ctx, (readCtx) => [
+        service.getBranches({ cert, year }, readCtx, budget),
+        service.sodStateMarkets(year, readCtx, budget),
       ]);
       dataAsOf = found.dataAsOf;
       const byState = new Map<string, { branch_count: number; deposits: number }>();
@@ -524,9 +525,9 @@ export const getDepositsTool = tool('fdic_get_deposits', {
       dataset = await stageBranches(cert, name, found.rows);
     } else if (input.cert !== undefined && geography) {
       const cert = input.cert;
-      const [found, marketBuckets] = await Promise.all([
-        service.getBranches({ cert, geography, year }, ctx, budget),
-        service.sodMarketByCert({ geography, year }, ctx, budget),
+      const [found, marketBuckets] = await readGroup(ctx, (readCtx) => [
+        service.getBranches({ cert, geography, year }, readCtx, budget),
+        service.sodMarketByCert({ geography, year }, readCtx, budget),
       ]);
       dataAsOf = found.dataAsOf;
       const ranked = rankMarket(marketBuckets.buckets);

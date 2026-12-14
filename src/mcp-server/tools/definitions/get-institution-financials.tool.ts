@@ -14,7 +14,9 @@ import {
   resolveMetrics,
 } from '@/services/fdic/metric-catalog.js';
 import { reportDateToIso } from '@/services/fdic/query-builder.js';
+import { resolveInstitution } from '@/services/fdic/resolve-institution.js';
 import { blankAsUnset, metricEnum, reportDateInput } from '../input-schemas.js';
+import { InstitutionIdentity, identityLines } from '../institution-identity.js';
 import { cell, inline, metricValue, num } from '../markdown.js';
 import {
   metricSelectionFields,
@@ -67,41 +69,25 @@ export const getInstitutionFinancialsTool = tool('fdic_get_institution_financial
   }),
 
   output: z.object({
-    institution: z
-      .object({
-        cert: z.number().int().describe('FDIC certificate number.'),
-        name: z.string().describe('Current legal name, or the name at closing.'),
-        active: z.boolean().describe('True while the charter is open and insured.'),
-        city: z.string().describe('Headquarters city.'),
-        state: z.string().describe('Headquarters state postal code.'),
-        holding_company: z
-          .object({
-            name: z.string().describe('Top-tier holding company name.'),
-            rssd: z
-              .number()
-              .int()
-              .optional()
-              .describe('Federal Reserve RSSD ID of the holding company.'),
-          })
-          .optional()
-          .describe('Top-tier holding company; absent when none is on record.'),
-        last_report_date: z
-          .string()
-          .optional()
-          .describe('Quarter-end date of the latest Call Report on file (YYYY-MM-DD).'),
-        ended_on: z
-          .string()
-          .optional()
-          .describe('Date the charter ended (YYYY-MM-DD); inactive institutions only.'),
-        successor_cert: z
-          .number()
-          .int()
-          .optional()
-          .describe('CERT of the institution that continued the franchise.'),
-      })
-      .describe(
-        'Institution identity, status, holding company, and succession; fdic_search_institutions with certs returns the full record (charter class, regulator, county, dates, latest assets).',
-      ),
+    institution: InstitutionIdentity.extend({
+      holding_company: z
+        .object({
+          name: z.string().describe('Top-tier holding company name.'),
+          rssd: z
+            .number()
+            .int()
+            .optional()
+            .describe('Federal Reserve RSSD ID of the holding company.'),
+        })
+        .optional()
+        .describe('Top-tier holding company; absent when none is on record.'),
+      last_report_date: z
+        .string()
+        .optional()
+        .describe('Quarter-end date of the latest Call Report on file (YYYY-MM-DD).'),
+    }).describe(
+      'Institution profile or latest filing identity, with holding company and succession when known. For a full profile (charter class, regulator, county, dates, latest assets), call fdic_search_institutions with certs when a profile exists.',
+    ),
     metric_definitions: z
       .array(MetricDefinitionSchema)
       .describe('Field, unit, and basis of each metric in rows.'),
@@ -152,7 +138,7 @@ export const getInstitutionFinancialsTool = tool('fdic_get_institution_financial
     {
       reason: 'cert_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No institution record carries this CERT',
+      when: 'Neither an institution profile nor a Call Report carries this CERT',
       recovery:
         'Look up the CERT with fdic_search_institutions by name, then call this tool again with that CERT.',
       severity: 'notice',
@@ -214,7 +200,7 @@ export const getInstitutionFinancialsTool = tool('fdic_get_institution_financial
     // Settled, not Promise.all: an unknown CERT is cert_not_found even when the
     // history call fails, never that call's rate limit.
     const [profileResult, historyResult] = await Promise.allSettled([
-      service.getInstitution(input.cert, ctx, budget),
+      resolveInstitution(service, input.cert, ctx, budget),
       service.getFinancialHistory(
         {
           cert: input.cert,
@@ -228,22 +214,26 @@ export const getInstitutionFinancialsTool = tool('fdic_get_institution_financial
       ),
     ]);
     if (profileResult.status === 'rejected') throw profileResult.reason;
-    const inst = profileResult.value.institution;
+    const inst = profileResult.value;
     if (!inst) {
-      throw ctx.fail('cert_not_found', `No FDIC institution record carries CERT ${input.cert}.`);
+      throw ctx.fail(
+        'cert_not_found',
+        `No FDIC institution record carries CERT ${input.cert}. No Call Report carries it either.`,
+      );
     }
     if (historyResult.status === 'rejected') throw historyResult.reason;
     const history = historyResult.value;
 
     const notices: string[] = [];
-    if (!inst.active) {
-      const since = inst.ended_on ? `Inactive since ${inst.ended_on}` : 'Inactive';
+    const { identity, ...financials } = inst;
+    if (identity.active === false && !identity.status_as_of) {
+      const since = identity.ended_on ? `Inactive since ${identity.ended_on}` : 'Inactive';
       const last = inst.last_report_date
         ? `; its last report is ${inst.last_report_date}.`
         : '; no Call Report is on file for it.';
       const successor =
-        inst.successor_cert !== undefined
-          ? ` Successor CERT ${inst.successor_cert} continues the franchise.`
+        identity.successor_cert !== undefined
+          ? ` Successor CERT ${identity.successor_cert} continues the franchise.`
           : '';
       notices.push(`${since}${last}${successor}`);
     }
@@ -279,17 +269,7 @@ export const getInstitutionFinancialsTool = tool('fdic_get_institution_financial
     });
 
     return {
-      institution: {
-        cert: inst.cert,
-        name: inst.name,
-        active: inst.active,
-        city: inst.city,
-        state: inst.state,
-        ...(inst.holding_company ? { holding_company: inst.holding_company } : {}),
-        ...(inst.last_report_date ? { last_report_date: inst.last_report_date } : {}),
-        ...(inst.ended_on ? { ended_on: inst.ended_on } : {}),
-        ...(inst.successor_cert !== undefined ? { successor_cert: inst.successor_cert } : {}),
-      },
+      institution: { ...identity, ...financials },
       metric_definitions: metricDefinitions(metrics),
       rows: history.rows,
       quarters_available: history.total,
@@ -299,10 +279,7 @@ export const getInstitutionFinancialsTool = tool('fdic_get_institution_financial
 
   format: (result) => {
     const inst = result.institution;
-    const lines = [
-      `## ${inline(inst.name)} — CERT ${inst.cert}`,
-      `${inst.active ? 'Active' : 'Inactive'} · ${inline(inst.city)}, ${inst.state}`,
-    ];
+    const lines = identityLines(inst);
     if (inst.holding_company) {
       const rssd =
         inst.holding_company.rssd !== undefined ? ` (RSSD ${inst.holding_company.rssd})` : '';

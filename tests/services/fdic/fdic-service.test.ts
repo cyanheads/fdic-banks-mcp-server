@@ -270,6 +270,157 @@ describe('in-flight dedupe', () => {
   });
 });
 
+describe('parallel reads', () => {
+  const mixed = { cert: 628, eventTypes: ['merger', 'branch'] } as const;
+
+  it('reissues once for live joiners before an aborted transport unwinds, ignoring its late response', async () => {
+    vi.useFakeTimers();
+    const gate = Promise.withResolvers<void>();
+    const fake = new FakeFdic().on(
+      'institutions',
+      () => true,
+      async () => {
+        if (fake.requests.length > 1) return envelope('institutions', [HARBOR_BANK]);
+        await gate.promise;
+        return envelope('institutions', []);
+      },
+    );
+    const service = serviceOver(fake);
+    const caller = new AbortController();
+    const read = (signal?: AbortSignal) =>
+      service.query('institutions', CERT_QUERY, toolCtx(signal), callBudget());
+    const origin = read(caller.signal);
+    const joiners = Promise.all([read(), read()]);
+    caller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    const dispatched = fake.requests.length;
+    gate.resolve();
+    const [settled] = await Promise.allSettled([origin, joiners]);
+    expect(dispatched).toBe(2);
+    expect(settled?.status).toBe('rejected');
+    expect((await joiners).map((e) => e.total)).toEqual([1, 1]);
+    expect((await read()).total).toBe(1);
+    expect(fake.requests).toHaveLength(2);
+  });
+
+  it.each(['cancel', 'deadline'])(
+    'releases a joiner on %s without aborting the origin',
+    async (stop) => {
+      vi.useFakeTimers();
+      const gate = Promise.withResolvers<void>();
+      const fake = new FakeFdic().on(
+        'institutions',
+        () => true,
+        async () => {
+          await gate.promise;
+          return envelope('institutions', [HARBOR_BANK]);
+        },
+      );
+      const service = serviceOver(fake);
+      const origin = service.query('institutions', CERT_QUERY, toolCtx(), callBudget());
+      const caller = new AbortController();
+      const rejected = vi.fn();
+      const joiner = service
+        .query('institutions', CERT_QUERY, toolCtx(caller.signal), callBudget(100))
+        .catch(rejected);
+      if (stop === 'cancel') caller.abort(new DOMException('Stopped waiting', 'AbortError'));
+      await vi.advanceTimersByTimeAsync(100);
+      const early = rejected.mock.calls[0]?.[0];
+      expect(fake.requests[0]?.signal.aborted).toBe(false);
+      gate.resolve();
+      await joiner;
+      expect((await origin).rows).toHaveLength(1);
+      expect(fake.requests).toHaveLength(1);
+      if (stop === 'cancel') expect(early).toBe(caller.signal.reason);
+      else expect(early).toMatchObject({ code: JsonRpcErrorCode.Timeout });
+    },
+  );
+
+  it('aborts an in-flight history sibling and lets its live joiner reissue', async () => {
+    const failure = internalError('Branch read failed');
+    const fail = Promise.withResolvers<never>();
+    const fake = new FakeFdic().on(
+      'history',
+      () => true,
+      ({ params, signal }) => {
+        if (params.filters?.includes('"BR"')) return fail.promise;
+        if (fake.requests.length > 2) return envelope('history', []);
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      },
+    );
+    const service = serviceOver(fake);
+    const caller = toolCtx();
+    const pair = service.getInstitutionHistory(mixed, caller, callBudget());
+    const live = service.getInstitutionHistory(
+      { cert: 628, eventTypes: ['merger'] },
+      toolCtx(),
+      callBudget(),
+    );
+    fail.reject(failure);
+    await expect(pair).rejects.toBe(failure);
+    expect(caller.signal.aborted).toBe(false);
+    expect(fake.requests[0]?.signal.aborted).toBe(true);
+    expect((await live).events).toEqual([]);
+    expect(fake.requests).toHaveLength(3);
+  });
+
+  it('stops panel workers before the next run or page after a sibling fails', async () => {
+    vi.useFakeTimers();
+    const gate = Promise.withResolvers<void>();
+    const failure = internalError('First run failed');
+    const fake = new FakeFdic().on(
+      'financials',
+      () => true,
+      async ({ params }) => {
+        if (params.filters?.includes('20260630')) throw failure;
+        await gate.promise;
+        return envelope(
+          'financials',
+          params.filters?.includes('20260331') ? Array(10_000).fill({}) : [],
+        );
+      },
+    );
+    const plan = ['2026-06-30', '2026-03-31', '2025-12-31', '2025-09-30'].map((reportDate) => ({
+      reportDate,
+      rows: 10_001,
+    }));
+    const panel = serviceOver(fake).getPanelRows(
+      {},
+      plan,
+      ['total_assets'],
+      toolCtx(),
+      callBudget(),
+    );
+    await expect(panel).rejects.toBe(failure);
+    gate.resolve();
+    await vi.runAllTimersAsync();
+    expect(fake.requests).toHaveLength(3);
+    expect(fake.requests.slice(1).every((r) => r.signal.aborted)).toBe(true);
+  });
+
+  it('retries a transient history read without repeating its successful sibling', async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const fake = new FakeFdic().on(
+      'history',
+      () => true,
+      ({ params }) => {
+        if (params.filters?.includes('"FI"') && ++attempts === 1) {
+          throw serviceUnavailable('Retry history', { status: 503 });
+        }
+        return envelope('history', []);
+      },
+    );
+    const result = serviceOver(fake).getInstitutionHistory(mixed, toolCtx(), callBudget());
+    await vi.runAllTimersAsync();
+    expect((await result).events).toEqual([]);
+    expect(attempts).toBe(2);
+    expect(fake.requests).toHaveLength(3);
+  });
+});
+
 describe('relevance search reads', () => {
   const rows = Array.from({ length: 10_010 }, (_, i) => ({ ...HARBOR_BANK, CERT: 100_000 + i }));
   /** Order B moves the matches on either side of the 10,000-match seam across it. */

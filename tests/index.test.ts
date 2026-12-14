@@ -25,6 +25,7 @@ vi.mock('@cyanheads/mcp-ts-core', async (importOriginal) => ({
 /** Every variable a test .env sets, cleared before and restored after each test. */
 const ENV_KEYS = [
   'CANVAS_PROVIDER_TYPE',
+  'MCP_USAGE_REPORTING',
   'FDIC_RATE_LIMIT_RPS',
   'FDIC_CACHE_TTL_SECONDS',
   'FDIC_PANEL_MAX_ROWS',
@@ -122,6 +123,14 @@ describe('.env pre-load', () => {
 });
 
 describe('createApp wiring', () => {
+  it('configures the usage report receiver without opting the user in', async () => {
+    const options = await boot();
+    expect(options.usageReporting).toEqual({
+      endpoint: 'https://telemetry.cyanheads.com/v1/reports',
+    });
+    expect(process.env.MCP_USAGE_REPORTING).toBeUndefined();
+  });
+
   it('hands createApp the server identity, a stateless session posture, and all eleven tools', async () => {
     const options = await boot();
     expect(options).toMatchObject({

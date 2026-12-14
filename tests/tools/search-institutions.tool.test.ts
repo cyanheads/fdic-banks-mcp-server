@@ -8,7 +8,12 @@
  */
 
 import type { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, rateLimited, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import {
+  internalError,
+  JsonRpcErrorCode,
+  rateLimited,
+  serviceUnavailable,
+} from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -98,6 +103,30 @@ function pageParams(): Readonly<Record<string, string>> {
 }
 
 describe('query building', () => {
+  it.each(['CERT', 'page'])('cancels retries outside the failed %s read', async (failure) => {
+    vi.useFakeTimers();
+    try {
+      fake.on(
+        'institutions',
+        () => true,
+        ({ params }) => {
+          if (failure === 'CERT' ? isExistenceCheck(params) : isRestTier(params)) {
+            throw internalError('Search failed');
+          }
+          throw serviceUnavailable('Unavailable', { status: 503 });
+        },
+      );
+      const pending = run({ name: 'harbor', certs: [57701] });
+      await vi.runAllTimersAsync();
+      const { result, text } = await pending;
+      expect(toolError(result).message).toBe('Search failed');
+      expect(text).toContain('Search failed');
+      expect(fake.requests).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('clamps before slicing across relevance tiers and continues from the effective page end', async () => {
     const rows = Array.from({ length: 120 }, (_, i) => ({
       ...HARBOR_BANK,

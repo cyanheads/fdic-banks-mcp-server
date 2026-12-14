@@ -14,7 +14,12 @@
 
 import type { z } from '@cyanheads/mcp-ts-core';
 import type { DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode, rateLimited } from '@cyanheads/mcp-ts-core/errors';
+import {
+  internalError,
+  JsonRpcErrorCode,
+  rateLimited,
+  serviceUnavailable,
+} from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext,
   getEnrichment,
@@ -103,11 +108,37 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   disposeFdicService();
   initCanvasBridge(undefined);
   await duck?.shutdown(createMockContext());
   duck = undefined;
 });
+
+it.each([{ cert: CERT }, { cert: CERT, state: 'WA' }])(
+  'stops market retries after branch failure for %o',
+  async (input) => {
+    vi.useFakeTimers();
+    withLatestYear();
+    fake
+      .on('sod', isBranches, () => {
+        throw internalError('Branches failed');
+      })
+      .on(
+        'sod',
+        () => true,
+        () => {
+          throw serviceUnavailable('Unavailable', { status: 503 });
+        },
+      );
+    const pending = runToolContract(tool, input);
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expect(toolError(result).message).toBe('Branches failed');
+    expect(textOf(result)).toContain('Branches failed');
+    expect(fake.requests).toHaveLength(3);
+  },
+);
 
 function useDuckdb() {
   duck = createDuckdbCanvas();

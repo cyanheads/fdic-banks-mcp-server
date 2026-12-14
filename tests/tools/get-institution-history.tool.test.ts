@@ -118,6 +118,7 @@ describe('requests', () => {
       'ORG_ROLE_CDE:"FI" AND (CERT:867 OR OUT_CERT:867 OR SUR_CERT:867)',
     ]);
     expect(structured<Output>(result).event_types_filter).toEqual(DEFAULT_TYPES);
+    expect(fake.to('financials')).toHaveLength(0);
   });
 
   it('deduplicates event_types, echoes them, and reads branch rows only when branch is named', async () => {
@@ -368,9 +369,71 @@ describe('zero-event notices', () => {
   });
 });
 
-describe('errors', () => {
-  it('fails cert_not_found for a CERT without an institution record, on both surfaces', async () => {
+describe('Call Reports without an institution profile', () => {
+  it.each([0, 1])(
+    'keeps a single outgoing merger and dated status at offset %i',
+    async (offset) => {
+      withInstitution(null);
+      fake.on(
+        'financials',
+        () => true,
+        envelope('financials', [{ REPDTE: '20091231', ACTIVE: '1' }]),
+      );
+      withHistory([HISTORY.truistMerger, HISTORY.truistMergerSurvivor]);
+      const { result, text } = await run({ cert: 867, event_types: ['merger'], offset });
+      const out = structured<Output>(result);
+      expect(out.institution).toEqual({
+        cert: 867,
+        active: true,
+        status_as_of: '2009-12-31',
+        profile_note: expect.stringContaining('No FDIC institution profile'),
+      });
+      expect(text).toContain('Active as of 2009-12-31');
+      expect(text).toContain('No FDIC institution profile');
+      expect(text).not.toContain('undefined');
+      expect(out.data_as_of).toBe(INDEX.history.createTimestamp);
+      expect(out.total).toBe(1);
+      if (offset === 0) {
+        expect(out.events).toMatchObject([{ role: 'outgoing', counterparty: { cert: 9846 } }]);
+        expect(text).toContain('outgoing | Truist Bank · CERT 9846');
+      } else {
+        expect(out.events).toEqual([]);
+        expect(out.notice).toContain('past the last');
+        expect(text).toContain('past the last');
+      }
+    },
+  );
+
+  it.each([
+    { REPDTE: '20091231', ACTIVE: null },
+    { REPDTE: '20091231', ACTIVE: 'unknown' },
+    { REPDTE: null, ACTIVE: 1 },
+    { REPDTE: 'invalid', ACTIVE: 0 },
+  ])('omits unknown or undated status for %j', async (filing) => {
     withInstitution(null);
+    withHistory([]);
+    fake.on(
+      'financials',
+      () => true,
+      envelope('financials', [{ ...filing, NAME: 'A * B', CITY: '', STALP: null }]),
+    );
+    const { result, text } = await run({ cert: 57019 });
+    expect(structured<Output>(result).institution).toEqual({
+      cert: 57019,
+      name: 'A * B',
+      profile_note: expect.stringContaining('Current status is unknown'),
+    });
+    expect(text).toContain('A \\* B');
+    expect(text).toContain('Status unknown');
+    expect(text).toContain('No events for CERT 57019');
+    expect(text.includes('2009-12-31')).toBe(filing.REPDTE === '20091231');
+  });
+});
+
+describe('errors', () => {
+  it('fails cert_not_found for a CERT absent from both indexes, on both surfaces', async () => {
+    withInstitution(null);
+    fake.on('financials', () => true, envelope('financials', []));
     withHistory([HISTORY.truistMerger]);
     const { result, text } = await run({ cert: 99_999_999 });
     expect(toolError(result)).toMatchObject({
@@ -386,6 +449,7 @@ describe('errors', () => {
 
   it('fails cert_not_found, not the rate limit, when the history read is throttled for an unknown CERT', async () => {
     withInstitution(null);
+    fake.on('financials', () => true, envelope('financials', []));
     fake.on('history', () => true, throttled);
     const { result } = await run({ cert: 99_999_999 });
     expect(toolError(result).data?.reason).toBe('cert_not_found');
@@ -400,6 +464,68 @@ describe('errors', () => {
       data: { reason: 'upstream_rate_limited', retryAfter: 120 },
     });
     expect(text).toContain('wait 120 seconds');
+  });
+
+  it.each(['filing', 'history'])('propagates a throttled required %s read', async (failure) => {
+    withInstitution(null);
+    fake.on(
+      'financials',
+      () => true,
+      failure === 'filing' ? throttled : envelope('financials', [{ REPDTE: '20091231' }]),
+    );
+    fake.on('history', () => true, failure === 'history' ? throttled : envelope('history', []));
+    const { result, text } = await run({ cert: 57019 });
+    expect(toolError(result).data).toMatchObject({
+      reason: 'upstream_rate_limited',
+      retryAfter: 120,
+    });
+    expect(text).toContain('wait 120 seconds');
+  });
+
+  it('does not infer absence from a missing first hit with a positive filing count', async () => {
+    withInstitution(null);
+    withHistory([]);
+    fake.on('financials', () => true, envelope('financials', [], { total: 1 }));
+    const { result, text } = await run({ cert: 57019 });
+    expect(toolError(result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(text).toContain('returned no filing');
+  });
+
+  it('cancels the required filing lookup without another attempt', async () => {
+    const controller = new AbortController();
+    withInstitution(null);
+    withHistory([]);
+    fake.on(
+      'financials',
+      () => true,
+      () => {
+        controller.abort();
+        throw new DOMException('This operation was aborted', 'AbortError');
+      },
+    );
+    const { result } = await run({ cert: 57019 }, controller.signal);
+    expect(toolError(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(fake.to('financials')).toHaveLength(1);
+  });
+
+  it('honors cancellation while history is pending after both indexes miss', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const history = Promise.withResolvers<never>();
+    withInstitution(null);
+    fake.on('financials', () => true, envelope('financials', []));
+    fake.on(
+      'history',
+      () => true,
+      () => history.promise,
+    );
+    const pending = run({ cert: 57019 }, controller.signal);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.to('financials')).toHaveLength(1);
+    controller.abort();
+    history.reject(controller.signal.reason);
+    const { result } = await pending;
+    expect(toolError(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
   });
 
   it.each<[string, Input, string, string]>([

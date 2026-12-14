@@ -489,10 +489,49 @@ describe('both surfaces through the production contract', () => {
 });
 
 describe('errors', () => {
-  it('fails cert_not_found when no institution record carries the CERT', async () => {
+  it.each([
+    ['2025Q4', 'no_report_for_period', '2009-12-31'],
+    ['2026Q3', 'report_date_not_available', '2026-06-30'],
+  ])('classifies a filing-only CERT for %s', async (report_date, reason, date) => {
     withLatest();
     withOwnRow(null);
     withProfile(null);
+    fake.on(
+      'financials',
+      (p) => p.filters === 'CERT:57019',
+      envelope('financials', [{ REPDTE: '20091231' }]),
+    );
+    const { result, text } = await run({ cert: 57019, report_date });
+    expect(toolError(result).data).toMatchObject({
+      reason,
+      recovery: { hint: expect.stringContaining(date) },
+    });
+    expect(text).toContain(date);
+    expect(text).toContain(reason);
+    expect(fake.requests).toHaveLength(4);
+  });
+
+  it('keeps the last filing date when only the latest global quarter lookup fails', async () => {
+    withOwnRow(null);
+    withProfile(null);
+    fake.on('financials', isLatest, () => {
+      throw rateLimited('Fetch failed. Status: 429', { status: 429, retryAfter: '120' });
+    });
+    fake.on(
+      'financials',
+      (p) => p.filters === 'CERT:57019',
+      envelope('financials', [{ REPDTE: '20091231' }]),
+    );
+    const { result, text } = await run({ cert: 57019, report_date: '2025Q4' });
+    expect(toolError(result).data?.reason).toBe('no_report_for_period');
+    expect(text).toContain('its last report is 2009-12-31');
+  });
+
+  it('fails cert_not_found when neither index carries the CERT', async () => {
+    withLatest();
+    withOwnRow(null);
+    withProfile(null);
+    fake.on('financials', (p) => p.filters === 'CERT:999999', envelope('financials', []));
     const { result, text } = await run({ cert: 999999, report_date: '2026Q2' });
     const error = toolError(result);
     expect(error.code).toBe(JsonRpcErrorCode.NotFound);
@@ -511,6 +550,7 @@ describe('errors', () => {
     withOwnRow(null);
     withProfile(HARBOR_BANK);
     const { result, text } = await run({ cert: CERT, report_date: '2026-09-30' });
+    expect(fake.requests).toHaveLength(3);
     const error = toolError(result);
     expect(error.code).toBe(JsonRpcErrorCode.NotFound);
     expect(error.data?.reason).toBe('report_date_not_available');
@@ -653,6 +693,7 @@ describe('errors', () => {
   it('fails cert_not_found for an explicit quarter even when the latest-quarter lookup is throttled', async () => {
     withOwnRow(null);
     withProfile(null);
+    fake.on('financials', (p) => p.filters === 'CERT:999999', envelope('financials', []));
     fake.on('financials', isLatest, () => {
       throw rateLimited('Fetch failed. Status: 429', { status: 429, retryAfter: '30' });
     });

@@ -16,8 +16,10 @@ import {
 } from '@/services/fdic/change-codes.js';
 import { callBudget, getFdicService, PANEL_BUDGET_MS } from '@/services/fdic/fdic-service.js';
 import { isCalendarDate } from '@/services/fdic/query-builder.js';
+import { resolveInstitution } from '@/services/fdic/resolve-institution.js';
 import { blankAsUnset, calendarDateInput } from '../input-schemas.js';
-import { cell, inline, num } from '../markdown.js';
+import { InstitutionIdentity, identityLines } from '../institution-identity.js';
+import { cell, num } from '../markdown.js';
 
 /** Every type but `branch`: what an omitted `event_types` searches. */
 const DEFAULT_EVENT_TYPES = EVENT_TYPES.filter((type) => type !== 'branch');
@@ -122,24 +124,9 @@ export const getInstitutionHistoryTool = tool('fdic_get_institution_history', {
   }),
 
   output: z.object({
-    institution: z
-      .object({
-        cert: z.number().int().describe('FDIC certificate number.'),
-        name: z.string().describe('Current legal name, or the name at closing.'),
-        active: z.boolean().describe('True while the charter is open and insured.'),
-        city: z.string().describe('Headquarters city.'),
-        state: z.string().describe('Headquarters state postal code.'),
-        ended_on: z
-          .string()
-          .optional()
-          .describe('Date the charter ended (YYYY-MM-DD); inactive institutions only.'),
-        successor_cert: z
-          .number()
-          .int()
-          .optional()
-          .describe('CERT of the institution that continued the franchise.'),
-      })
-      .describe('The institution record for the CERT.'),
+    institution: InstitutionIdentity.describe(
+      'Identity from the institution profile or latest Call Report.',
+    ),
     events: z.array(EventSchema).describe('Events on this page, newest first.'),
     total: z.number().int().describe('Events matching the filters across all pages.'),
     next_offset: z
@@ -167,7 +154,7 @@ export const getInstitutionHistoryTool = tool('fdic_get_institution_history', {
     {
       reason: 'cert_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No institution record carries this CERT',
+      when: 'Neither an institution profile nor a Call Report carries this CERT',
       recovery:
         'Look up the CERT with fdic_search_institutions by name, then call this tool again with that CERT.',
       severity: 'notice',
@@ -230,7 +217,7 @@ export const getInstitutionHistoryTool = tool('fdic_get_institution_history', {
     // Settled, not Promise.all: an unknown CERT is cert_not_found even when the
     // history read fails, never that read's rate limit.
     const [profileResult, historyResult] = await Promise.allSettled([
-      service.getInstitution(input.cert, ctx, budget),
+      resolveInstitution(service, input.cert, ctx, budget),
       service.getInstitutionHistory(
         {
           cert: input.cert,
@@ -243,9 +230,12 @@ export const getInstitutionHistoryTool = tool('fdic_get_institution_history', {
       ),
     ]);
     if (profileResult.status === 'rejected') throw profileResult.reason;
-    const inst = profileResult.value.institution;
+    const inst = profileResult.value;
     if (!inst) {
-      throw ctx.fail('cert_not_found', `No FDIC institution record carries CERT ${input.cert}.`);
+      throw ctx.fail(
+        'cert_not_found',
+        `No FDIC institution record carries CERT ${input.cert}. No Call Report carries it either.`,
+      );
     }
     if (historyResult.status === 'rejected') throw historyResult.reason;
     const history = historyResult.value;
@@ -283,15 +273,7 @@ export const getInstitutionHistoryTool = tool('fdic_get_institution_history', {
     ctx.log.info('Institution history', { cert: input.cert, total, returned: events.length });
 
     return {
-      institution: {
-        cert: inst.cert,
-        name: inst.name,
-        active: inst.active,
-        city: inst.city,
-        state: inst.state,
-        ...(inst.ended_on ? { ended_on: inst.ended_on } : {}),
-        ...(inst.successor_cert !== undefined ? { successor_cert: inst.successor_cert } : {}),
-      },
+      institution: inst.identity,
       events,
       total,
       ...(hasMore ? { next_offset: end } : {}),
@@ -303,13 +285,11 @@ export const getInstitutionHistoryTool = tool('fdic_get_institution_history', {
   format: (result) => {
     const inst = result.institution;
     const status = [
-      inst.active ? 'Active' : 'Inactive',
-      `${inline(inst.city)}, ${inst.state}`,
+      identityLines(inst).join('\n'),
       inst.ended_on ? `ended ${inst.ended_on}` : undefined,
       inst.successor_cert !== undefined ? `successor CERT ${inst.successor_cert}` : undefined,
     ].filter(Boolean);
     const lines = [
-      `## ${inline(inst.name)} — CERT ${inst.cert}`,
       status.join(' · '),
       `${num(result.total)} ${result.total === 1 ? 'event' : 'events'} of types ${result.event_types_filter.join(', ')}; ${result.events.length} shown, newest first. Data as of ${result.data_as_of}.`,
     ];

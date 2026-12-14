@@ -50,6 +50,7 @@ import {
 } from '../helpers/tool-results.js';
 
 type Output = z.infer<typeof queryFinancialsTool.output> & {
+  rows: NonNullable<z.infer<typeof queryFinancialsTool.output>['rows']>;
   cap?: number;
   notice?: string;
   shown?: number;
@@ -185,7 +186,12 @@ async function run(input: Input, signal?: AbortSignal) {
 async function handle(input: Input) {
   const ctx = createMockContext({ errors: tool.errors });
   const output = await tool.handler(tool.input.parse(input), ctx);
-  return { output, enrichment: getEnrichment(ctx), log: ctx.log as MockContextLogger };
+  if (!output.rows) throw new Error('Expected a panel page');
+  return {
+    output: { ...output, rows: output.rows },
+    enrichment: getEnrichment(ctx),
+    log: ctx.log as MockContextLogger,
+  };
 }
 
 /** The panel table's data rows in content[], one string per row. */
@@ -463,6 +469,7 @@ describe('requests', () => {
     expect(output.notice).toBe(clamp);
     expect(text).toContain('## Call Report panel — 2026-03-31 to 2026-06-30');
     expect(text).toContain(`> ${clamp}`);
+    expect(text).not.toContain('as requested');
   });
 
   it('names a window cut back to the latest quarter in the zero-hit notice too', async () => {
@@ -513,6 +520,51 @@ describe('requests', () => {
 });
 
 describe('quarter planning under the panel row cap', () => {
+  it('does not infer a continuation date from an incomplete preflight', async () => {
+    withLatest();
+    fake.on('financials', isPreflight, aggEnvelope('financials', 'REPDTE', [], { total: 1 }));
+    const { result, text } = await run({});
+    expect(toolError(result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(text).toContain('incomplete');
+  });
+
+  it.each([{}, { '20260630': 2 }])(
+    'preserves the applied start without a cut, even across empty quarters (%j)',
+    async (quarters) => {
+      withPanel(quarters);
+      const { result, text } = await run({ from_date: '2024Q1', to_date: '2026Q2' });
+      expect(structured<Output>(result).report_dates.from).toBe('2024-03-31');
+      expect(text).toContain('## Call Report panel — 2024-03-31 to 2026-06-30');
+      expect(text).not.toContain('resume');
+    },
+  );
+
+  it.each([0, 2, 30])(
+    'reports the retained range across sorts, gaps and pages at offset %i',
+    async (offset) => {
+      withPanel({ '20240331': 1, '20240930': 50_000, '20251231': 2, '20260630': 2 });
+      const { result, text } = await run({
+        from_date: '2024Q1',
+        to_date: '2026Q2',
+        sort_by: 'total_assets',
+        limit: 1,
+        offset,
+      });
+      const output = structured<Output>(result);
+      expect(output).toMatchObject({
+        total_matching: 50_005,
+        rows_fetched: 4,
+        report_dates: { from: '2025-12-31', to: '2026-06-30' },
+      });
+      expect(text).toContain('## Call Report panel — 2025-12-31 to 2026-06-30');
+      expect(text).not.toContain('as requested');
+      for (const part of ['2024-03-31', 'to_date', '2024-09-30', 'offset 0', 'filters']) {
+        expect(output.notice).toContain(part);
+        expect(text).toContain(part);
+      }
+    },
+  );
+
   it('fetches whole quarters newest first and drops the oldest quarter that would overflow', async () => {
     withPanel({ '20251231': 20_000, '20260331': 20_000, '20260630': 20_000 });
     const { output, enrichment } = await handle({
@@ -576,6 +628,9 @@ describe('quarter planning under the panel row cap', () => {
     });
     expect(output.rows[0]).toMatchObject({ cert: 50_000, values: { total_assets: 51_000 } });
     expect(enrichment.notice).toEqual(expect.stringContaining('50000'));
+    expect(output.report_dates.from).toBe('2026-06-30');
+    expect(enrichment.notice).toMatch(/2026-06-30.*narrow.*before/i);
+    expect(enrichment.notice).not.toContain('set to_date');
   });
 
   it('describes a capped single-quarter panel on content[] without claiming older quarters are missing', async () => {
@@ -590,6 +645,7 @@ describe('quarter planning under the panel row cap', () => {
     );
     expect(text).not.toContain('oldest quarters missing');
     expect(text).toMatch(/^> .*only its first 50000 institutions by CERT were fetched/m);
+    expect(text).toMatch(/^> .*2026-06-30.*narrow/m);
   });
 
   it('reports a truncated panel that fits the page with a notice and no page truncation', async () => {
@@ -805,6 +861,7 @@ describe('staging', () => {
       truncated: true,
       maxRows: 50_000,
       rowCount: 40,
+      queryParams: { from_date: '2026-06-30', to_date: '2026-06-30' },
     });
   });
 
@@ -974,7 +1031,7 @@ describe('offset paging', () => {
       limit: 15,
     };
     const capNote =
-      "The panel matched 60040 rows, and only the newest 1 quarters (40 rows) fit this server's panel row cap (50000); the older quarters are missing — narrow the filters or the date range to cover them.";
+      'The panel matched 60040 rows. The row cap (50000) kept 40 rows from 2026-06-30 onward. To resume, keep from_date 2026-03-31 and the same filters, set to_date to 2026-03-31 and restart at offset 0.';
 
     const second = await handle({ ...input, offset: 15 });
     expect(second.output).toMatchObject({

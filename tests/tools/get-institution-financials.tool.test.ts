@@ -10,9 +10,9 @@ import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, rateLimited } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getInstitutionFinancialsTool } from '@/mcp-server/tools/definitions/get-institution-financials.tool.js';
-import { disposeFdicService } from '@/services/fdic/fdic-service.js';
+import { disposeFdicService, FdicService, initFdicService } from '@/services/fdic/fdic-service.js';
 import { METRIC_NAMES, ZERO_UNREPORTED_NOTE } from '@/services/fdic/metric-catalog.js';
 import {
   DEFAULT_METRIC_FIELDS,
@@ -46,6 +46,7 @@ beforeEach(() => {
 
 afterEach(() => {
   disposeFdicService();
+  vi.useRealTimers();
 });
 
 /** The `/institutions` profile row; `null` for a CERT with no record. */
@@ -98,7 +99,10 @@ describe('requests', () => {
       QUARTERS.map((q) => healthRow(CERT, q)),
       143,
     );
-    await handle({ cert: CERT });
+    const { output } = await handle({ cert: CERT });
+    expect(fake.requests).toHaveLength(2);
+    expect(output.institution).not.toHaveProperty('status_as_of');
+    expect(output.institution).not.toHaveProperty('profile_note');
 
     expect(fake.to('institutions')[0]?.params).toMatchObject({ filters: 'CERT:57701', limit: '1' });
     expect(historyParams()).toEqual({
@@ -337,8 +341,140 @@ describe('both surfaces through the production contract', () => {
   });
 });
 
+describe('Call Reports without an institution profile', () => {
+  it('retries the all-date lookup within the original budget and dates inactive status', async () => {
+    vi.useFakeTimers();
+    const timeouts: number[] = [];
+    initFdicService(
+      new FdicService({
+        pacer: createPacer({ name: 'fdic-budget' }),
+        getJson: async (url, opts) => {
+          if (
+            url.searchParams.get('fields')?.includes('ACTIVE') &&
+            url.pathname.endsWith('/financials')
+          )
+            timeouts.push(opts.timeoutMs);
+          return fake.getJson(url, opts);
+        },
+      }),
+    );
+    fake.on(
+      'institutions',
+      () => true,
+      () => {
+        vi.setSystemTime(Date.now() + 20_000);
+        return envelope('institutions', []);
+      },
+    );
+    fake.on(
+      'financials',
+      (p) => p.fields?.includes('ACTIVE') ?? false,
+      () => {
+        if (timeouts.length === 1)
+          throw rateLimited('Fetch failed. Status: 429', { status: 429, retryAfter: '2' });
+        return envelope('financials', [{ ACTIVE: 0, REPDTE: '20091231' }]);
+      },
+    );
+    withHistory([{ REPDTE: '20091231', DEP: 0 }]);
+    const pending = run({ cert: 57019, metrics: ['total_deposits'] });
+    await vi.advanceTimersByTimeAsync(2000);
+    const { result, text } = await pending;
+    expect(timeouts).toEqual([25000, 23000]);
+    expect(fake.to('financials')[1]?.params).toEqual({
+      filters: 'CERT:57019',
+      fields: 'REPDTE,NAME,CITY,STALP,ACTIVE',
+      limit: '1',
+      sort_by: 'REPDTE',
+      sort_order: 'DESC',
+    });
+    expect(structured<Output>(result).institution).toMatchObject({
+      active: false,
+      status_as_of: '2009-12-31',
+    });
+    expect(text).toContain('Inactive as of 2009-12-31');
+    expect(text).not.toContain('Inactive;');
+  });
+
+  it.each([
+    { to_date: '2009Q4', rows: [{ REPDTE: '20091231', ASSET: 51796, DEP: 0 }], total: 39 },
+    { to_date: '2009Q3', rows: [{ REPDTE: '20090930', ASSET: 50000, DEP: 1 }], total: 38 },
+    { to_date: '1990Q1', rows: [], total: 0 },
+  ])('uses the last filing across all dates through $to_date', async ({ to_date, rows, total }) => {
+    withProfile(null);
+    fake.on(
+      'financials',
+      (p) => p.filters === 'CERT:57019',
+      envelope('financials', [
+        {
+          REPDTE: '20091231',
+          NAME: 'FULTON FINL ADVISORS N A',
+          CITY: 'LANCASTER',
+          ACTIVE: 1,
+          STALP: 'PA',
+          STNAME: 'PENNSYLVANIA',
+        },
+      ]),
+    );
+    withHistory(rows, total);
+    const { result, text } = await run({
+      cert: 57019,
+      quarters: 1,
+      metrics: ['total_assets', 'total_deposits'],
+      to_date,
+    });
+    const out = structured<Output>(result);
+    expect(out.institution).toEqual({
+      cert: 57019,
+      name: 'FULTON FINL ADVISORS N A',
+      city: 'LANCASTER',
+      state: 'PA',
+      active: true,
+      status_as_of: '2009-12-31',
+      last_report_date: '2009-12-31',
+      profile_note: expect.stringContaining('No FDIC institution profile'),
+    });
+    expect(text).toContain('Active as of 2009-12-31 · LANCASTER, PA');
+    expect(text).toContain('No FDIC institution profile');
+    expect(out.data_as_of).toBe(INDEX.financials.createTimestamp);
+    expect(out.quarters_available).toBe(total);
+    expect(fake.requests).toHaveLength(3);
+    if (total === 0) {
+      expect(out.rows).toEqual([]);
+      expect(out.notice).toContain('its reports run through 2009-12-31');
+      expect(text).toContain('Widen from_date/to_date');
+    } else {
+      expect(out.truncated).toBe(true);
+      expect(out.rows).toEqual(
+        total === 39
+          ? [{ report_date: '2009-12-31', values: { total_assets: 51796, total_deposits: 0 } }]
+          : [{ report_date: '2009-09-30', values: { total_assets: 50000, total_deposits: 1 } }],
+      );
+      expect(text).toContain('Showing the latest 1 of');
+    }
+  });
+
+  it('propagates a shed filing lookup when the queue cannot confirm absence', async () => {
+    const pacer = createPacer({ name: 'fdic-shed', limits: [{ requests: 2, perMs: 60_000 }] });
+    installFakeService(fake, { pacer });
+    withProfile(null);
+    withHistory([]);
+    const { result, text } = await run({ cert: 57019, from_date: '2025Q1' });
+    expect(toolError(result).data).toMatchObject({ reason: 'pacer_shed', retryable: true });
+    expect(text).toContain('reason pacer_shed');
+  });
+});
+
 describe('errors', () => {
-  it('fails cert_not_found when no institution record carries the CERT', async () => {
+  it('does not treat a counted but missing profile as a confirmed miss', async () => {
+    fake.on('institutions', () => true, envelope('institutions', [], { total: 1 }));
+    withHistory([]);
+    const { result, text } = await run({ cert: CERT });
+    expect(toolError(result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(text).toContain('returned no profile');
+    expect(fake.to('financials')).toHaveLength(1);
+  });
+
+  it('fails cert_not_found when neither index carries the CERT', async () => {
     withProfile(null);
     withHistory([]);
     const { result, text } = await run({ cert: 999999 });
@@ -353,14 +489,16 @@ describe('errors', () => {
     expect(text).toContain('reason cert_not_found');
   });
 
-  it.each<[string, () => void]>([
+  it.each<[string, () => Promise<void> | void]>([
     [
       'the shared request queue sheds the history call',
-      () => {
-        // The profile call takes the one slot; the history call is shed.
-        const pacer = createPacer({ name: 'fdic-shed', limits: [{ requests: 1, perMs: 60_000 }] });
+      async () => {
+        // Prime both identity lookups and the first window. Only the new window is shed.
+        const pacer = createPacer({ name: 'fdic-shed', limits: [{ requests: 3, perMs: 60_000 }] });
         installFakeService(fake, { pacer });
         withHistory([]);
+        await run({ cert: 999999, from_date: '2024Q1' });
+        expect(fake.requests).toHaveLength(3);
       },
     ],
     [
@@ -368,7 +506,7 @@ describe('errors', () => {
       () => {
         fake.on(
           'financials',
-          () => true,
+          (p) => p.filters !== 'CERT:999999',
           () => {
             throw rateLimited('Fetch failed. Status: 429', { status: 429, retryAfter: '30' });
           },
@@ -376,9 +514,11 @@ describe('errors', () => {
       },
     ],
   ])('fails cert_not_found for an unknown CERT even when %s', async (_label, failHistory) => {
-    failHistory();
     withProfile(null);
-    const { result } = await run({ cert: 999999 });
+    fake.on('financials', (p) => p.filters === 'CERT:999999', envelope('financials', []));
+    await failHistory();
+    const { result } = await run({ cert: 999999, from_date: '2025Q1' });
+    expect(fake.requests).toHaveLength(3);
     expect(toolError(result)).toMatchObject({
       code: JsonRpcErrorCode.NotFound,
       data: { reason: 'cert_not_found' },

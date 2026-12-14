@@ -25,7 +25,7 @@ export const metricSelectionFields = {
   processed_metrics: z
     .array(z.string().describe('Processed metric.'))
     .optional()
-    .describe('Metrics actually queried, including automatic panel sort/filter metrics.'),
+    .describe('Projected metrics, including automatic sort/filter metrics for ungrouped panels.'),
   deferred_metrics: z
     .array(z.string().describe('Deferred metric.'))
     .optional()

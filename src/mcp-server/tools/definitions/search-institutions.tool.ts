@@ -10,6 +10,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { BANK_CLASS_CODES } from '@/services/fdic/bank-classes.js';
 import { callBudget, getFdicService } from '@/services/fdic/fdic-service.js';
 import { normalizeInstitutionName } from '@/services/fdic/query-builder.js';
+import { readGroup } from '@/services/fdic/read-group.js';
 import type { InstitutionStatus } from '@/services/fdic/types.js';
 import { normalizeState } from '@/services/fdic/us-states.js';
 import { blankAsUnset, stateInput } from '../input-schemas.js';
@@ -321,9 +322,9 @@ export const searchInstitutionsTool = tool('fdic_search_institutions', {
 
     const service = getFdicService();
     const budget = callBudget();
-    const [page, existing] = await Promise.all([
-      service.searchInstitutions(query, ctx, budget),
-      certs && !pageProvesExistence ? service.existingCerts(certs, ctx, budget) : undefined,
+    const [page, existing] = await readGroup(ctx, (readCtx) => [
+      service.searchInstitutions(query, readCtx, budget),
+      certs && !pageProvesExistence ? service.existingCerts(certs, readCtx, budget) : undefined,
     ]);
 
     const found = existing ?? new Set(page.rows.map((row) => row.cert));

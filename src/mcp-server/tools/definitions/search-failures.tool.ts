@@ -11,6 +11,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { FAILURE_METHOD_CODES, failureMethodLabel } from '@/services/fdic/failure-methods.js';
 import { callBudget, getFdicService } from '@/services/fdic/fdic-service.js';
 import { isCalendarDate, nameTokens as tokenize } from '@/services/fdic/query-builder.js';
+import { readGroup } from '@/services/fdic/read-group.js';
 import type { FailureAggregation, FailureBucket, FailureFilters } from '@/services/fdic/types.js';
 import { normalizeState } from '@/services/fdic/us-states.js';
 import { blankAsUnset, calendarDateInput, stateInput } from '../input-schemas.js';
@@ -362,33 +363,25 @@ export const searchFailuresTool = tool('fdic_search_failures', {
 
     const service = getFdicService();
     const budget = callBudget();
-    const completenessGroup = groupBy ?? 'method';
-    const [page, missingCost, missingAssets, missingDeposits, grouped] = await Promise.all([
-      service.searchFailures(
-        filters,
-        { sort: input.sort, limit, offset: input.offset },
-        ctx,
-        budget,
-      ),
-      service.aggregateFailures(filters, completenessGroup, { missingField: 'COST' }, ctx, budget),
-      service.aggregateFailures(
-        filters,
-        completenessGroup,
-        { missingField: 'QBFASSET' },
-        ctx,
-        budget,
-      ),
-      service.aggregateFailures(
-        filters,
-        completenessGroup,
-        { missingField: 'QBFDEP' },
-        ctx,
-        budget,
-      ),
-      groupBy && groupBy !== 'method'
-        ? service.aggregateFailures(filters, groupBy, {}, ctx, budget)
-        : undefined,
-    ]);
+    const [page, missingCost, missingAssets, missingDeposits, grouped] = await readGroup(
+      ctx,
+      (readCtx) => {
+        const aggregate = (options: Parameters<typeof service.aggregateFailures>[2]) =>
+          service.aggregateFailures(filters, groupBy ?? 'method', options, readCtx, budget);
+        return [
+          service.searchFailures(
+            filters,
+            { sort: input.sort, limit, offset: input.offset },
+            readCtx,
+            budget,
+          ),
+          aggregate({ missingField: 'COST' }),
+          aggregate({ missingField: 'QBFASSET' }),
+          aggregate({ missingField: 'QBFDEP' }),
+          groupBy && groupBy !== 'method' ? aggregate({}) : undefined,
+        ];
+      },
+    );
 
     const missingForMethod = missingCost.byMethod;
     const summary = {

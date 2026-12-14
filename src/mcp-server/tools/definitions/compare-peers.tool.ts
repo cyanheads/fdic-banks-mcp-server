@@ -17,6 +17,7 @@ import {
 } from '@/services/fdic/metric-catalog.js';
 import { computePeerStats } from '@/services/fdic/peer-stats.js';
 import { reportDateToIso } from '@/services/fdic/query-builder.js';
+import { resolveInstitution } from '@/services/fdic/resolve-institution.js';
 import { normalizeState } from '@/services/fdic/us-states.js';
 import { blankAsUnset, metricEnum, reportDateInput, stateInput } from '../input-schemas.js';
 import { cell, inline, metricValue, num } from '../markdown.js';
@@ -202,7 +203,7 @@ export const comparePeersTool = tool('fdic_compare_peers', {
     {
       reason: 'cert_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No institution record carries this CERT',
+      when: 'Neither an institution profile nor a Call Report carries this CERT',
       recovery:
         'Look up the CERT with fdic_search_institutions by name, then call this tool again with that CERT.',
       severity: 'notice',
@@ -332,13 +333,16 @@ export const comparePeersTool = tool('fdic_compare_peers', {
       // Settled, not Promise.all: the latest-quarter lookup only refines which
       // miss this is, so its failure never hides cert_not_found.
       const [profileResult, latestResult] = await Promise.allSettled([
-        service.getInstitution(input.cert, ctx, budget),
+        resolveInstitution(service, input.cert, ctx, budget),
         defaulted ? undefined : service.latestReportDate(ctx, budget),
       ]);
       if (profileResult.status === 'rejected') throw profileResult.reason;
       const profile = profileResult.value;
-      if (!profile.institution) {
-        throw ctx.fail('cert_not_found', `No FDIC institution record carries CERT ${input.cert}.`);
+      if (!profile) {
+        throw ctx.fail(
+          'cert_not_found',
+          `No FDIC institution record carries CERT ${input.cert}. No Call Report carries it either.`,
+        );
       }
       if (latestResult.status === 'rejected') {
         if (ctx.signal.aborted) throw latestResult.reason;
@@ -361,7 +365,7 @@ export const comparePeersTool = tool('fdic_compare_peers', {
           },
         );
       }
-      const last = profile.institution.last_report_date;
+      const last = profile.last_report_date;
       throw ctx.fail(
         'no_report_for_period',
         `CERT ${input.cert} filed no Call Report for ${reportDate}${last ? `; its last report is ${last}` : ''}.`,

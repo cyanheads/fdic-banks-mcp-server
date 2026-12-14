@@ -16,6 +16,7 @@ import {
   McpError,
   rateLimited,
   serviceUnavailable,
+  timeout,
 } from '@cyanheads/mcp-ts-core/errors';
 import {
   createPacer,
@@ -39,6 +40,12 @@ import {
   str,
 } from './normalize.js';
 import {
+  type CapitalTotals,
+  CENTS_PER_THOUSAND,
+  capitalTotals,
+  panelBuckets,
+} from './panel-buckets.js';
+import {
   and,
   anyOf,
   type Clause,
@@ -56,6 +63,7 @@ import {
   repdteToIso,
   usDateToIso,
 } from './query-builder.js';
+import { mapPool, readGroup } from './read-group.js';
 import type {
   BranchRecord,
   CallBudget,
@@ -752,24 +760,6 @@ function panelRuns(plan: readonly PanelQuarter[]): PanelRun[] {
   return runs;
 }
 
-/** Runs `fn` over `items` with at most `limit` in flight, keeping input order. */
-async function mapPool<T, R>(
-  items: readonly T[],
-  limit: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const index = next++;
-      results[index] = await fn(items[index] as T);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return results;
-}
-
 function totalsOf(block: Record<string, unknown>, prefix = ''): FailureTotals {
   return {
     count: num(block.count) ?? 0,
@@ -786,6 +776,24 @@ function totalsOf(block: Record<string, unknown>, prefix = ''): FailureTotals {
 interface InFlight {
   promise: Promise<FdicEnvelope>;
   signal: AbortSignal;
+}
+
+/** A joiner's cancellation and deadline end only its own wait. */
+async function joinRead(pending: InFlight, caller: AbortSignal, budget: CallBudget) {
+  const signal = AbortSignal.any([caller, pending.signal]);
+  const wait = Promise.withResolvers<never>();
+  const cancel = () => wait.reject(signal.reason);
+  const timer = setTimeout(
+    () => wait.reject(timeout('Timed out waiting for a shared FDIC request.')),
+    budget.deadlineAt - Date.now(),
+  );
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return await Promise.race([pending.promise, wait.promise]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+  }
 }
 
 /** A relevance chunk as served, and whether its order matched the one earlier pages were cut from. */
@@ -847,17 +855,20 @@ export class FdicService {
     ctx: Context,
     budget: CallBudget,
   ): Promise<FdicEnvelope> {
+    ctx.signal.throwIfAborted();
     const key = url.toString();
     const cached = this.cache.get(key);
     if (cached) return cached;
 
     const pending = this.inflight.get(key);
-    if (pending) {
+    if (pending && !pending.signal.aborted) {
       try {
-        return await pending.promise;
+        return await joinRead(pending, ctx.signal, budget);
       } catch (err) {
-        // The originating caller cancelled; a live caller issues its own request.
-        if (!pending.signal.aborted || ctx.signal.aborted) throw err;
+        // Rejoin any replacement already started by another live caller.
+        if (!pending.signal.aborted || ctx.signal.aborted || Date.now() >= budget.deadlineAt)
+          throw err;
+        return this.fetchEnvelope(url, endpoint, ctx, budget);
       }
     }
 
@@ -868,6 +879,8 @@ export class FdicService {
     this.inflight.set(key, entry);
     try {
       const envelope = await entry.promise;
+      // A late response must not overwrite the live joiners' replacement.
+      ctx.signal.throwIfAborted();
       this.cache.set(key, envelope);
       return envelope;
     } finally {
@@ -995,11 +1008,9 @@ export class FdicService {
     ctx: Context,
     budget: CallBudget,
   ): Promise<InstitutionPage> {
-    const local = new AbortController();
-    const readCtx: Context = { ...ctx, signal: AbortSignal.any([ctx.signal, local.signal]) };
     // One read per chunk within the call, even with the response cache off.
     const reads = new Map<string, Promise<OrderedChunk>>();
-    const chunk = (tier: number, index: number): Promise<OrderedChunk> => {
+    const chunk = (tier: number, index: number, readCtx: Context): Promise<OrderedChunk> => {
       const key = `${tier}:${index}`;
       let read = reads.get(key);
       if (!read) {
@@ -1022,49 +1033,44 @@ export class FdicService {
       return read;
     };
 
-    try {
-      const heads = await Promise.all(
-        tiers.map((filters, tier) =>
-          tier === 0 && offset === 0
-            ? chunk(0, 0).then((c) => c.envelope)
-            : this.query('institutions', { search, filters, limit: 0 }, readCtx, budget),
-        ),
-      );
+    const heads = await readGroup(ctx, (readCtx) =>
+      tiers.map((filters, tier) =>
+        tier === 0 && offset === 0
+          ? chunk(0, 0, readCtx).then((c) => c.envelope)
+          : this.query('institutions', { search, filters, limit: 0 }, readCtx, budget),
+      ),
+    );
 
-      // Each tier's part of the page, as row ranges [from, to) within its chunks.
-      const end = offset + limit;
-      const slices: { from: number; index: number; tier: number; to: number }[] = [];
-      let start = 0;
-      for (const [tier, head] of heads.entries()) {
-        const from = Math.max(offset, start) - start;
-        const to = Math.min(end, start + head.total) - start;
-        for (let index = Math.floor(from / MAX_PAGE); from < to && index * MAX_PAGE < to; index++) {
-          const base = index * MAX_PAGE;
-          slices.push({
-            tier,
-            index,
-            from: Math.max(from, base) - base,
-            to: Math.min(to, base + MAX_PAGE) - base,
-          });
-        }
-        start += head.total;
+    // Each tier's part of the page, as row ranges [from, to) within its chunks.
+    const end = offset + limit;
+    const slices: { from: number; index: number; tier: number; to: number }[] = [];
+    let start = 0;
+    for (const [tier, head] of heads.entries()) {
+      const from = Math.max(offset, start) - start;
+      const to = Math.min(end, start + head.total) - start;
+      for (let index = Math.floor(from / MAX_PAGE); from < to && index * MAX_PAGE < to; index++) {
+        const base = index * MAX_PAGE;
+        slices.push({
+          tier,
+          index,
+          from: Math.max(from, base) - base,
+          to: Math.min(to, base + MAX_PAGE) - base,
+        });
       }
-
-      const parts = await Promise.all(
-        slices.map(async (s) => ({ ...s, read: await chunk(s.tier, s.index) })),
-      );
-      return {
-        rows: parts
-          .flatMap((p) => p.read.envelope.rows.slice(p.from, p.to))
-          .map(normalizeInstitution),
-        total: start,
-        dataAsOf: (heads[0] as FdicEnvelope).dataAsOf,
-        orderUnconfirmed: offset > 0 && parts.some((p) => !p.read.confirmed),
-      };
-    } catch (err) {
-      local.abort();
-      throw err;
+      start += head.total;
     }
+
+    const parts = await readGroup(ctx, (readCtx) =>
+      slices.map(async (s) => ({ ...s, read: await chunk(s.tier, s.index, readCtx) })),
+    );
+    return {
+      rows: parts
+        .flatMap((p) => p.read.envelope.rows.slice(p.from, p.to))
+        .map(normalizeInstitution),
+      total: start,
+      dataAsOf: (heads[0] as FdicEnvelope).dataAsOf,
+      orderUnconfirmed: offset > 0 && parts.some((p) => !p.read.confirmed),
+    };
   }
 
   /**
@@ -1128,6 +1134,11 @@ export class FdicService {
       budget,
     );
     const row = envelope.rows[0];
+    if (!row && envelope.total !== 0) {
+      throw serviceUnavailable(
+        `FDIC counted an institution for CERT ${cert} but returned no profile. Retry the lookup.`,
+      );
+    }
     return {
       dataAsOf: envelope.dataAsOf,
       ...(row ? { institution: normalizeInstitution(row) } : {}),
@@ -1314,14 +1325,176 @@ export class FdicService {
       ctx,
       budget,
     );
-    const quarters = envelope.rows
-      .map((row) => ({
-        reportDate: repdteToIso(str(row.data.REPDTE) ?? ''),
-        rows: num(row.data.count) ?? 0,
-      }))
-      .filter((q) => q.rows > 0)
-      .sort((a, b) => (a.reportDate < b.reportDate ? 1 : -1));
+    const quarters = Array.from(panelBuckets(envelope, 'REPDTE'), ([reportDate, bucket]) => ({
+      reportDate,
+      rows: bucket.count,
+    })).sort((a, b) => (a.reportDate < b.reportDate ? 1 : -1));
     return { quarters, total: envelope.total, dataAsOf: envelope.dataAsOf };
+  }
+
+  /**
+   * FDIC sums a missing field as zero. Count reporters for each column over
+   * the same cohort and index so an unreported total stays distinct from a real zero.
+   */
+  async aggregatePanel(
+    filters: PanelFilters,
+    from: string,
+    to: string,
+    groupBy: 'quarter' | 'state',
+    metrics: readonly MetricName[],
+    ctx: Context,
+    budget: CallBudget,
+  ) {
+    const field = groupBy === 'quarter' ? 'REPDTE' : 'STALP';
+    const cohort = and(range('REPDTE', isoToRepdte(from), isoToRepdte(to)), panelClause(filters));
+    const params = { agg_by: field, agg_limit: MAX_PAGE, limit: 0 };
+    const base = await this.query(
+      'financials',
+      {
+        ...params,
+        filters: cohort,
+        agg_sum_fields: metricFields(metrics).join(','),
+      },
+      ctx,
+      budget,
+    );
+    const groups = panelBuckets(base, field);
+    const counts = await mapPool(
+      groups.size ? metrics : [],
+      PANEL_RUN_CONCURRENCY,
+      ctx,
+      async (metric, readCtx) => {
+        const def = METRIC_CATALOG[metric];
+        const response = await this.query(
+          'financials',
+          {
+            ...params,
+            filters: and(
+              cohort,
+              range(def.field, undefined, undefined),
+              def.zeroMeansUnreported ? notEq(def.field, 0) : undefined,
+            ),
+          },
+          readCtx,
+          budget,
+        );
+        const reporters = panelBuckets(response, field);
+        if (
+          response.dataAsOf !== base.dataAsOf ||
+          Array.from(reporters).some(
+            ([key, bucket]) => bucket.count > (groups.get(key)?.count ?? 0),
+          )
+        ) {
+          throw serviceUnavailable(
+            'FDIC reporter counts do not match the financial cohort. Retry the query.',
+          );
+        }
+        return { metric, field: def.field, reporters };
+      },
+    );
+    const ordered = [...groups].sort(([a], [b]) => (a < b ? -1 : 1));
+    if (groupBy === 'quarter') ordered.reverse();
+    // BankFind truncates older capital amounts per filing before summing.
+    const capital = metrics.filter((metric) =>
+      ['tier1_capital', 'total_risk_based_capital', 'risk_weighted_assets'].includes(metric),
+    );
+    const historical = new Map<string, CapitalTotals>();
+    if (capital.length && groups.size && from < '2002-01-01') {
+      const plan =
+        groupBy === 'state'
+          ? [{ reportDate: from, rows: base.total }]
+          : ordered
+              .filter(([date]) => date < '2002-01-01')
+              .map(([reportDate, bucket]) => ({ reportDate, rows: bucket.count }));
+      const fields = [
+        'CERT',
+        'REPDTE',
+        ...(groupBy === 'state' ? ['STALP'] : []),
+        ...metricFields(capital),
+      ].join(',');
+      await mapPool(panelRuns(plan), PANEL_RUN_CONCURRENCY, ctx, async (run, readCtx) => {
+        const reported = counts.some(
+          ({ metric, reporters }) =>
+            capital.includes(metric) &&
+            [...reporters.keys()].some(
+              (key) => groupBy === 'state' || (key >= run.oldest && key <= run.newest),
+            ),
+        );
+        if (!reported) return;
+        const pages = this.panelPages(run, filters, fields, readCtx, budget);
+        const totals = await capitalTotals(pages, run, field, capital, base.dataAsOf);
+        for (const [key, total] of totals) {
+          if (groups.get(key)?.count !== total.banks) {
+            throw serviceUnavailable(
+              'FDIC capital filings do not match the financial cohort. Retry the query.',
+            );
+          }
+          historical.set(key, total);
+        }
+      });
+    }
+    const buckets = ordered.map(([key, { count, data }]) => {
+      const values = Object.fromEntries(
+        counts.map(({ metric, field, reporters }) => {
+          const reporting_banks = reporters.get(key)?.count ?? 0;
+          const amount = historical.get(key)?.amounts.get(metric);
+          if (
+            historical.has(key) &&
+            capital.includes(metric) &&
+            (amount?.reporters ?? 0) !== reporting_banks
+          ) {
+            throw serviceUnavailable(
+              'FDIC capital reporters do not match the filings. Retry the query.',
+            );
+          }
+          const sum = amount ? amount.cents / CENTS_PER_THOUSAND : num(data[`sum_${field}`]);
+          if (
+            (reporting_banks && sum === null) ||
+            (!reporting_banks && sum !== null && sum !== 0)
+          ) {
+            throw serviceUnavailable(
+              'FDIC returned an inconsistent financial sum. Retry the query.',
+            );
+          }
+          return [metric, { sum: reporting_banks ? sum : null, reporting_banks }];
+        }),
+      );
+      return {
+        ...(groupBy === 'quarter' ? { report_date: key } : { state: key }),
+        banks: count,
+        values,
+      };
+    });
+    return { buckets, total: base.total, dataAsOf: base.dataAsOf };
+  }
+
+  /** Offset paging is safe only for a single quarter, where CERT is unique. */
+  private async *panelPages(
+    run: PanelRun,
+    filters: PanelFilters,
+    fields: string,
+    ctx: Context,
+    budget: CallBudget,
+  ) {
+    const clause = and(
+      panelClause(filters),
+      run.newest === run.oldest
+        ? eq('REPDTE', isoToRepdte(run.newest))
+        : range('REPDTE', isoToRepdte(run.oldest), isoToRepdte(run.newest)),
+    );
+    let fetched = 0;
+    while (fetched < run.rows) {
+      const limit = Math.min(MAX_PAGE, run.rows - fetched);
+      const envelope = await this.query(
+        'financials',
+        { filters: clause, fields, sort_by: 'CERT', sort_order: 'ASC', limit, offset: fetched },
+        ctx,
+        budget,
+      );
+      yield envelope;
+      fetched += envelope.rows.length;
+      if (envelope.rows.length < limit) break;
+    }
   }
 
   /**
@@ -1338,49 +1511,30 @@ export class FdicService {
     ctx: Context,
     budget: CallBudget,
   ): Promise<PanelRow[]> {
-    const base = panelClause(filters);
     const fields = ['CERT', 'NAME', 'STALP', 'REPDTE', ...metricFields(metrics)].join(',');
-    const perRun = await mapPool(panelRuns(plan), PANEL_RUN_CONCURRENCY, async (run) => {
-      const clause = and(
-        base,
-        run.newest === run.oldest
-          ? eq('REPDTE', isoToRepdte(run.newest))
-          : range('REPDTE', isoToRepdte(run.oldest), isoToRepdte(run.newest)),
-      );
-      const rows: PanelRow[] = [];
-      let fetched = 0;
-      while (fetched < run.rows) {
-        const limit = Math.min(MAX_PAGE, run.rows - fetched);
-        const envelope = await this.query(
-          'financials',
-          {
-            filters: clause,
-            fields,
-            sort_by: 'CERT',
-            sort_order: 'ASC',
-            limit,
-            offset: fetched,
-          },
-          ctx,
-          budget,
-        );
-        fetched += envelope.rows.length;
-        for (const row of envelope.rows) {
-          const cert = num(row.data.CERT);
-          const repdte = str(row.data.REPDTE);
-          if (cert === null || repdte === undefined) continue;
-          rows.push({
-            cert,
-            name: str(row.data.NAME) ?? '',
-            state: str(row.data.STALP) ?? '',
-            report_date: repdteToIso(repdte),
-            values: metricValues(row.data, metrics),
-          });
+    const perRun = await mapPool(
+      panelRuns(plan),
+      PANEL_RUN_CONCURRENCY,
+      ctx,
+      async (run, readCtx) => {
+        const rows: PanelRow[] = [];
+        for await (const envelope of this.panelPages(run, filters, fields, readCtx, budget)) {
+          for (const row of envelope.rows) {
+            const cert = num(row.data.CERT);
+            const repdte = str(row.data.REPDTE);
+            if (cert === null || repdte === undefined) continue;
+            rows.push({
+              cert,
+              name: str(row.data.NAME) ?? '',
+              state: str(row.data.STALP) ?? '',
+              report_date: repdteToIso(repdte),
+              values: metricValues(row.data, metrics),
+            });
+          }
         }
-        if (envelope.rows.length < limit) break;
-      }
-      return rows;
-    });
+        return rows;
+      },
+    );
     return perRun.flat();
   }
 
@@ -1506,7 +1660,7 @@ export class FdicService {
     budget: CallBudget,
   ): Promise<{ dataAsOf: string; events: HistoryEvent[] }> {
     const types = new Set(q.eventTypes);
-    const [institution, branch] = await Promise.all([
+    const [institution, branch] = await readGroup(ctx, (readCtx) => [
       q.eventTypes.some((type) => type !== 'branch')
         ? this.readHistory(
             and(
@@ -1515,7 +1669,7 @@ export class FdicService {
             ),
             HISTORY_INSTITUTION_FIELDS,
             {},
-            ctx,
+            readCtx,
             budget,
           )
         : undefined,
@@ -1524,7 +1678,7 @@ export class FdicService {
             and(eq('CERT', q.cert), eq('ORG_ROLE_CDE', 'BR')),
             HISTORY_BRANCH_FIELDS,
             { ...(q.from ? { from: q.from } : {}), ...(q.to ? { to: q.to } : {}) },
-            ctx,
+            readCtx,
             budget,
           )
         : undefined,

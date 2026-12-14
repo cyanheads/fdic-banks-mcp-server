@@ -8,10 +8,15 @@
  */
 
 import type { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, rateLimited } from '@cyanheads/mcp-ts-core/errors';
+import {
+  internalError,
+  JsonRpcErrorCode,
+  rateLimited,
+  serviceUnavailable,
+} from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { searchFailuresTool } from '@/mcp-server/tools/definitions/search-failures.tool.js';
 import { disposeFdicService } from '@/services/fdic/fdic-service.js';
 import {
@@ -58,6 +63,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   disposeFdicService();
 });
 
@@ -135,6 +141,31 @@ async function handle(input: Input) {
 }
 
 describe('requests', () => {
+  it.each([undefined, 'method', 'year'] as const)(
+    'drops queued aggregates after page failure (group_by %s)',
+    async (groupBy) => {
+      vi.useFakeTimers();
+      installFakeService(fake, { pacer: createPacer({ name: 'failures', minStartGapMs: 200 }) });
+      fake
+        .on('failures', isRows, () => {
+          throw internalError('Page failed');
+        })
+        .on(
+          'failures',
+          () => true,
+          () => {
+            throw serviceUnavailable('Unavailable', { status: 503 });
+          },
+        );
+      const pending = run({ name: 'first', ...(groupBy ? { group_by: groupBy } : {}) });
+      await vi.runAllTimersAsync();
+      const { result, text } = await pending;
+      expect(toolError(result).message).toBe('Page failed');
+      expect(text).toContain('Page failed');
+      expect(fake.requests).toHaveLength(1);
+    },
+  );
+
   it('caps deduplicated CERTs and pages, and preserves every distinct method', async () => {
     withSearch();
     const certs = Array.from({ length: 51 }, (_, i) => i + 1);
