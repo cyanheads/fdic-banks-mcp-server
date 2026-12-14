@@ -2,11 +2,10 @@
 
 **Server:** fdic-banks-mcp-server
 **Version:** 0.4.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
-**Held dependencies:** `@duckdb/node-api` stays on `^1.5.6-r.2`: on DuckDB 2 every canvas holds an unbounded `async_threads` pool, which panics Bun at macOS's thread cap ([mcp-ts-core#870](https://github.com/cyanheads/mcp-ts-core/issues/870)). `vitest` and `@vitest/coverage-istanbul` stay at exactly `5.1.0`: 5.1.1's forks pool calls `child.channel.unref()`, which Bun lacks, and the threads pool cannot run `tests/index.test.ts`, which calls `process.chdir()`.
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
 
@@ -121,10 +120,11 @@ export const searchInstitutionsTool = tool('fdic_search_institutions', {
 Conventions every `fdic_` tool follows:
 
 - Optional inputs are wrapped in `blankAsUnset()` (`src/mcp-server/tools/input-schemas.ts`): form clients submit every field, and a blank string means unset.
-- A handler that calls FDIC takes one `callBudget()` (`callBudget(PANEL_BUDGET_MS)` for the panel) and passes it to every service call, and declares `pacer_shed` and `upstream_rate_limited` with `thrownBy: 'service'`.
+- A handler that calls FDIC takes one `callBudget()` (`callBudget(PANEL_BUDGET_MS)` for `fdic_query_financials` and branch history) and passes it to every service call, and declares `pacer_shed` and `upstream_rate_limited` with `thrownBy: 'service'`.
+- Use `readGroup` or `mapPool` when a failed read must cancel its siblings. Keep CERT resolution separate from history reads and peer date checks (`docs/design.md` Design Decision 42).
 - Dollar amounts stay in thousands, as FDIC publishes them; every data response carries `data_as_of`, and `format()` states the unit.
 - Upstream free text reaches `format()` through `inline()` / `cell()` from `src/mcp-server/tools/markdown.ts`; each escapes active Markdown once, and renders a value that Markdown cannot carry as plain text (an empty string, edge whitespace, or any Unicode line break) as its JSON string literal in a one-line code span, so `content[]` carries the same string as `structuredContent`. Numbers go through `num()` / `metricValue()`, which render every digit JSON carries with en-US grouping.
-- A producer pages its rows with `limit` / `offset` and `next_offset`. At offset 0, a result larger than `limit` is also staged through `getCanvasBridge()?.stage(…)` and the notice uses `stagedNotice()`; later pages never stage (`docs/design.md` Design Decision 60).
+- A producer pages its rows with `limit` / `offset` and `next_offset`. At offset 0, a result larger than `limit` is also staged through `getCanvasBridge()?.stage(…)` and the notice uses `stagedNotice()`; later pages never stage (`docs/design.md` Design Decision 60). Grouped financials return all buckets inline without paging or staging.
 
 ### Resources and prompts
 
@@ -160,11 +160,11 @@ export function getServerConfig(): ServerConfig {
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`FDIC_RATE_LIMIT_RPS`) not the path (`rateLimitRps`). Throws `ConfigurationError`, which the framework prints as a clean startup banner.
+`parseEnvConfig` loads `.env` before parsing and names the failing variable (`FDIC_RATE_LIMIT_RPS`) in a `ConfigurationError`. A call before `createApp()` exits with the raw error. A call in `setup()` uses the framework's startup banner.
 
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off` and rejects anything else, so `=false` actually disables.
+For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off/y/n/enabled/disabled` and rejects anything else, so `=false` actually disables.
 
-`src/index.ts` loads `.env` itself before `createApp()`, because two values are read before the framework's own load: the drop gate (`buildToolDefinitions({ dropEnabled })`) and the `CANVAS_PROVIDER_TYPE ||= 'duckdb'` default that turns dataframe staging on (`||=`, so an empty value from a client or plugin config also gets it). `CANVAS_PROVIDER_TYPE=none` turns it off; `manifest.json` pins `none` for the bundle (see Bundling).
+`src/index.ts` loads `.env` before setting `CANVAS_PROVIDER_TYPE ||= 'duckdb'`, which runs before the drop gate calls `getServerConfig()`. An empty value takes the default. Set `CANVAS_PROVIDER_TYPE=none` to disable staging, as `manifest.json` does for the bundle.
 
 ### Server identity and instructions
 
@@ -174,6 +174,7 @@ For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("
 await createApp({
   name: 'fdic-banks-mcp-server',
   title: 'fdic-banks-mcp-server', // must match the unscoped package name — enforced by lint:packaging
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: buildToolDefinitions({ dropEnabled: getServerConfig().dataframeDropEnabled }),
   resources: [],
   prompts: [],
@@ -237,7 +238,7 @@ No tool asks the caller for input mid-call, so `ctx.requestInput`, `ctx.inputs`,
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -289,7 +290,10 @@ src/
       fdic-service.ts                   # BankFind client: cache → dedupe → retry → pacer → transport (init/accessor)
       query-builder.ts                  # Filter clauses, place-name spellings, county names, report-date and name normalization
       normalize.ts                      # Raw BankFind rows → domain records
-      metric-catalog.ts                 # 60 curated Call Report metrics (field, unit, basis) + default set
+      metric-catalog.ts                 # 68 Call Report metrics and 15 defaults
+      panel-buckets.ts                  # Validate financial bucket keys, counts and coverage
+      read-group.ts                     # Cancel sibling reads and bound concurrency
+      resolve-institution.ts            # Profile lookup with latest filing fallback
       peer-stats.ts                     # Peer median, quartiles, percentile, rank
       asset-bands.ts, bank-classes.ts, change-codes.ts, coverage.ts,
       failure-methods.ts, insurance-funds.ts, us-states.ts   # Static reference tables
@@ -303,6 +307,8 @@ src/
         index.ts                        # buildToolDefinitions() — the drop gate
       input-schemas.ts                  # blankAsUnset(), date, metric, and state inputs
       markdown.ts                       # format() helpers: inline, cell, num, metricValue
+      institution-identity.ts           # Shared profile and dated filing schema and Markdown
+      read-bounds.ts                    # Selection limits, deferrals and enrichment
 skills/
   fdic-banks-guide/SKILL.md             # Published agent skill: identifier chains, gates, workflows
 ```
@@ -393,7 +399,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -418,7 +424,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`), except a variable that acts only on staged dataframes (`FDIC_DATASET_TTL_SECONDS`, `FDIC_DATAFRAME_DROP_ENABLED`), which the canvas-off bundle leaves out. `lint:packaging` (run by `devcheck`) verifies that every `manifest.json` variable is in `server.json`, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges.** The README header carries the Claude Desktop badge, which downloads the `.mcpb` from the latest GitHub Release, and Cursor and VS Code badges whose payloads encode `npx -y @cyanheads/fdic-banks-mcp-server`. Regenerate those two payloads when the package name changes or a required env var is added; the `base64` / `encodeURIComponent` snippets are in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges.** Claude Desktop downloads the latest `.mcpb`, Codex links to setup instructions, and GitHub Copilot installs `npx -y @cyanheads/fdic-banks-mcp-server` through VS Code. Regenerate the Copilot payload when the package name changes or a required env var is added using `framework-skills/polish-docs-meta/references/readme.md`.
 
 ---
 
@@ -470,7 +476,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
@@ -483,7 +489,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 - [ ] A new or removed tool also updates `buildToolDefinitions()` (`src/mcp-server/tools/definitions/index.ts`), the README tool tables and count, and the `instructions` string in `src/index.ts`
 - [ ] A new env var also updates `server.json` (both `packages[]` entries), `manifest.json` (`mcp_config.env` + `user_config`), `.env.example`, and the README Configuration table
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
-- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, Cursor, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
+- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`
